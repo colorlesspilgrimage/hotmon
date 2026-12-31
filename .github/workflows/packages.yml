@@ -16,8 +16,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint-scripts:
+  changes:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      packaging: ${{ steps.filter.outputs.packaging }}
+      deb-matrix: ${{ steps.filter.outputs.deb-matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select packaging jobs
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          packaging=true
+          if [ "$EVENT_NAME" != "workflow_call" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              range="$BASE_SHA...HEAD"
+            else
+              range="$BEFORE..HEAD"
+            fi
+            if ! git diff --name-only "$range" | grep -Eq '^(src/|packaging/|scripts/packaging/|tests/|CMakeLists\.txt$|README\.md$|\.github/workflows/)'; then
+              packaging=false
+            fi
+          fi
+          matrix='[{"image":"debian:trixie","release":true,"artifact":"package-deb"}]'
+          if [ "$packaging" = true ]; then
+            matrix='[{"image":"debian:trixie","release":true,"artifact":"package-deb"},{"image":"ubuntu:26.04","release":false,"artifact":"package-deb-ubuntu-26.04"}]'
+          fi
+          echo "packaging=$packaging" >> "$GITHUB_OUTPUT"
+          echo "deb-matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  source-tarball:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,22 +66,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y shellcheck python3-yaml python-is-python3
+          sudo apt-get install -y --no-install-recommends shellcheck python3-yaml python-is-python3
       - name: Shellcheck
         run: shellcheck --shell=bash scripts/packaging/*.sh tests/packaging/*.sh
       - name: Parse workflow YAML
         run: python -c "import sys,yaml;[yaml.safe_load(open(f)) for f in sys.argv[1:]]" .github/workflows/*.yml
       - name: Workflow rules
         run: tests/packaging/check_workflow_rules.sh .
-
-  source-tarball:
-    runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - name: Read version
         id: ver
         run: echo "version=$(scripts/packaging/read-version.sh)" >> "$GITHUB_OUTPUT"
@@ -59,8 +90,9 @@ jobs:
           if-no-files-found: error
 
   build-deb:
-    needs: source-tarball
+    needs: [changes, source-tarball]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container: ${{ matrix.image }}
     defaults:
       run:
@@ -68,26 +100,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: debian:trixie
-            release: true
-            artifact: package-deb
-          - image: ubuntu:26.04
-            release: false
-            artifact: package-deb-ubuntu-26.04
+        include: ${{ fromJSON(needs.changes.outputs.deb-matrix) }}
     steps:
       - name: Install build tools
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
-          if [ -f /etc/os-release ] && grep -q '^ID=ubuntu$' /etc/os-release; then
-            apt-get update
-            apt-get install -y ca-certificates software-properties-common
-            add-apt-repository -y universe
-          fi
           apt-get update
-          apt-get install -y build-essential debhelper dpkg-dev cmake pkgconf libncurses-dev libyyjson-dev libgtest-dev git ca-certificates
+          apt-get install -y --no-install-recommends build-essential debhelper dpkg-dev cmake pkgconf libncurses-dev libyyjson-dev libgtest-dev git ca-certificates
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -138,8 +159,10 @@ jobs:
           if-no-files-found: error
 
   build-rpm:
-    needs: source-tarball
+    needs: [changes, source-tarball]
+    if: needs.changes.outputs.packaging == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container: fedora:latest
     defaults:
       run:
@@ -148,7 +171,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          dnf install -y rpm-build gcc-c++ cmake pkgconf-pkg-config ncurses-devel yyjson-devel gtest-devel git
+          dnf install -y --setopt=install_weak_deps=False rpm-build gcc-c++ cmake pkgconf-pkg-config ncurses-devel yyjson-devel gtest-devel git
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -181,9 +204,11 @@ jobs:
           if-no-files-found: error
 
   build-pacman:
-    needs: source-tarball
+    needs: [changes, source-tarball]
+    if: needs.changes.outputs.packaging == 'true'
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    timeout-minutes: 15
+    container: archlinux:base-devel
     defaults:
       run:
         shell: bash
@@ -191,7 +216,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed base-devel cmake pkgconf ncurses yyjson gtest polkit iw iproute2 git
+          pacman -Syu --noconfirm --needed cmake pkgconf ncurses yyjson gtest polkit iw iproute2 git
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
